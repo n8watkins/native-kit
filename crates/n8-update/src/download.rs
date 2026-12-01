@@ -50,11 +50,33 @@ pub struct Progress {
 /// A downloaded file in a temporary folder of its own, removed on drop.
 #[derive(Debug)]
 pub struct Downloaded {
-    // Held for its Drop, which removes the folder; read only by `keep`.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    dir: tempfile::TempDir,
+    /// `None` once `keep` has handed the folder to an installer.
+    dir: Option<tempfile::TempDir>,
     path: PathBuf,
     len: u64,
+}
+
+impl Drop for Downloaded {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            remove_folder(dir);
+        }
+    }
+}
+
+/// Removes a download's folder. On Windows a virus scanner often still holds
+/// a freshly written program for a moment, which makes the first attempt fail
+/// (and `TempDir`'s own drop gives up silently), so it tries again for a few
+/// seconds before leaving the folder to the system's temp clean-up.
+fn remove_folder(dir: tempfile::TempDir) {
+    let path = dir.keep();
+    for attempt in 0..10u64 {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => thread::sleep(Duration::from_millis(100 * (attempt + 1))),
+        }
+    }
 }
 
 impl Downloaded {
@@ -91,9 +113,11 @@ impl Downloaded {
     /// Keeps the folder and the file after this value is dropped, and
     /// returns the file's path (an installer that outlives the app needs it).
     #[cfg(windows)]
-    pub(crate) fn keep(self) -> PathBuf {
-        let _ = self.dir.keep();
-        self.path
+    pub(crate) fn keep(mut self) -> PathBuf {
+        if let Some(dir) = self.dir.take() {
+            let _ = dir.keep();
+        }
+        self.path.clone()
     }
 }
 
@@ -318,11 +342,17 @@ pub fn download(
     check_url(url)?;
     let dir = tempfile::Builder::new().prefix("n8-update-").tempdir()?;
     let path = dir.path().join(file_name);
-    let mut file = File::create(&path)?;
-    let len = stream(url, limits, |chunk| file.write_all(chunk), progress)?;
+    // Built first, so a failure below removes the folder through its Drop.
+    let mut downloaded = Downloaded {
+        dir: Some(dir),
+        path,
+        len: 0,
+    };
+    let mut file = File::create(&downloaded.path)?;
+    downloaded.len = stream(url, limits, |chunk| file.write_all(chunk), progress)?;
     file.sync_all()?;
     drop(file);
-    Ok(Downloaded { dir, path, len })
+    Ok(downloaded)
 }
 
 #[cfg(test)]
