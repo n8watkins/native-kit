@@ -1,0 +1,2 @@
+# Signature fixtures are signed byte for byte: never convert line endings.
+crates/n8-update/tests/fixtures/** -text
