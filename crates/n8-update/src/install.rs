@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::download::VerifiedDownload;
+use crate::file::VerifiedDownload;
 use crate::Error;
 
 /// How the setup shows itself, as Tauri's `windows.installMode`.
@@ -52,16 +52,36 @@ pub struct Installer {
 }
 
 impl Installer {
-    /// The setup in `download`, which must be a Windows program (the plugin
-    /// refuses anything else as `InvalidUpdaterFormat`). By default the app
-    /// is started again after the install with no arguments, as the plugin's
-    /// `restart_after_install` default; see [`Self::restart_with`].
-    pub fn nsis(download: VerifiedDownload, mode: InstallMode) -> Result<Self, Error> {
-        let mut header = [0u8; 2];
-        let mut file = std::fs::File::open(download.path())?;
-        std::io::Read::read_exact(&mut file, &mut header).map_err(|_| Error::NotAnInstaller)?;
-        if &header != b"MZ" {
+    /// The setup in `download`, which must be a Windows program named `.exe`
+    /// (the plugin refuses anything else as `InvalidUpdaterFormat`) and must
+    /// install a version strictly newer than `current_version`, the running
+    /// app's: the version the setup was signed for, or with
+    /// [`crate::SignedVersion::IfPresent`] and an old signature, the
+    /// announced one. So a downgrade is refused here whatever the caller
+    /// checked before.
+    ///
+    /// By default the app is started again after the install with no
+    /// arguments, as the plugin's `restart_after_install` default; see
+    /// [`Self::restart_with`].
+    pub fn nsis(
+        download: VerifiedDownload,
+        mode: InstallMode,
+        current_version: &str,
+    ) -> Result<Self, Error> {
+        let is_exe = download
+            .path()
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+        if !is_exe || !download.bytes()?.starts_with(b"MZ") {
             return Err(Error::NotAnInstaller);
+        }
+        let current = crate::parse_version(current_version)?;
+        let offered = download.version()?;
+        if !crate::is_newer(&offered, &current) {
+            return Err(Error::NotNewer {
+                offered: offered.to_string(),
+                current: current.to_string(),
+            });
         }
         Ok(Self {
             download,
@@ -114,19 +134,22 @@ impl Installer {
         String::from_utf16_lossy(&self.parameters_wide())
     }
 
-    /// Starts the setup and returns at once; the app must then exit so the
-    /// setup can replace its files. The setup's folder is kept (the setup
-    /// runs from it), as the plugin keeps its own.
+    /// Checks the held file's signature once more, then starts the setup and
+    /// returns at once; the app must then exit so the setup can replace its
+    /// files. The setup's folder is kept (the setup runs from it), as the
+    /// plugin keeps its own; if the start fails, the folder is removed.
     ///
     /// Stop the app's own work (open files, child processes, locks) before
     /// calling this.
     pub fn launch(self) -> Result<PathBuf, Error> {
+        self.download.reverify()?;
         #[cfg(windows)]
         {
             let parameters = self.parameters_wide();
-            let path = self.download.into_download().keep();
-            shell_execute_open(&path, &parameters)?;
-            Ok(path)
+            // Started while the file is still held, so the bytes just checked
+            // are the bytes Windows runs.
+            shell_execute_open(self.download.path(), &parameters)?;
+            Ok(self.download.into_download().keep())
         }
         #[cfg(not(windows))]
         {

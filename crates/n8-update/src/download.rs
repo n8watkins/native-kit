@@ -1,16 +1,18 @@
 //! Fetching feeds and updates: HTTPS only, a size cap, a stall limit, and a
 //! fresh temporary folder per download that is removed when the download is
-//! dropped (unless an installer takes it over).
+//! dropped (unless a started setup takes it over).
 
-use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use crate::verify::verify_release;
-use crate::{Error, Release, SignedVersion, Verified};
+use crate::file::Downloaded;
+use crate::Error;
+
+/// Compiled into every build with the `loopback-http` test feature and into
+/// no other, so a release check can refuse a build that contains it.
+pub const LOOPBACK_HTTP_MARKER: &str = "n8-update: loopback-http test feature compiled in";
 
 /// The rules every request follows.
 #[derive(Debug, Clone)]
@@ -22,7 +24,9 @@ pub struct Limits {
     pub stall: Duration,
     /// The longest wait for a connection.
     pub connect: Duration,
-    /// The longest a whole request may take, a last resort behind `stall`.
+    /// The longest a whole request may take. `stall` only notices a server
+    /// that stops sending; one that trickles a byte now and then keeps a
+    /// download alive until this limit ends it.
     pub total: Duration,
     /// The `User-Agent` header.
     pub user_agent: String,
@@ -34,7 +38,7 @@ impl Default for Limits {
             max_bytes: 512 * 1024 * 1024,
             stall: Duration::from_secs(90),
             connect: Duration::from_secs(30),
-            total: Duration::from_secs(60 * 60),
+            total: Duration::from_secs(15 * 60),
             user_agent: format!("n8-update/{}", crate::VERSION),
         }
     }
@@ -47,108 +51,6 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
-/// A downloaded file in a temporary folder of its own, removed on drop.
-#[derive(Debug)]
-pub struct Downloaded {
-    /// `None` once `keep` has handed the folder to an installer.
-    dir: Option<tempfile::TempDir>,
-    path: PathBuf,
-    len: u64,
-}
-
-impl Drop for Downloaded {
-    fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            remove_folder(dir);
-        }
-    }
-}
-
-/// Removes a download's folder. On Windows a virus scanner often still holds
-/// a freshly written program for a moment, which makes the first attempt fail
-/// (and `TempDir`'s own drop gives up silently), so it tries again for a few
-/// seconds before leaving the folder to the system's temp clean-up.
-fn remove_folder(dir: tempfile::TempDir) {
-    let path = dir.keep();
-    for attempt in 0..10u64 {
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => thread::sleep(Duration::from_millis(100 * (attempt + 1))),
-        }
-    }
-}
-
-impl Downloaded {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Checks the file against `release`'s signature and announced version
-    /// with the app's `public_key`. On failure the file is removed with the
-    /// download.
-    pub fn verify(
-        self,
-        release: &Release,
-        public_key: &str,
-        policy: SignedVersion,
-    ) -> Result<VerifiedDownload, Error> {
-        let bytes = std::fs::read(&self.path)?;
-        let verified = verify_release(&bytes, release, public_key, policy)?;
-        Ok(VerifiedDownload {
-            download: self,
-            verified,
-            release: release.clone(),
-        })
-    }
-
-    /// Keeps the folder and the file after this value is dropped, and
-    /// returns the file's path (an installer that outlives the app needs it).
-    #[cfg(windows)]
-    pub(crate) fn keep(mut self) -> PathBuf {
-        if let Some(dir) = self.dir.take() {
-            let _ = dir.keep();
-        }
-        self.path.clone()
-    }
-}
-
-/// A download whose signature checked out. Only this can become an
-/// [`crate::Installer`].
-#[derive(Debug)]
-pub struct VerifiedDownload {
-    download: Downloaded,
-    verified: Verified,
-    release: Release,
-}
-
-impl VerifiedDownload {
-    pub fn path(&self) -> &Path {
-        self.download.path()
-    }
-
-    pub fn verified(&self) -> &Verified {
-        &self.verified
-    }
-
-    pub fn release(&self) -> &Release {
-        &self.release
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn into_download(self) -> Downloaded {
-        self.download
-    }
-}
-
 /// Refuses anything but `https:`, and plain `http:` on this computer when the
 /// `loopback-http` feature is on. Returns whether the address is loopback
 /// HTTP.
@@ -157,12 +59,16 @@ fn check_url(url: &str) -> Result<bool, Error> {
     if lower.starts_with("https://") {
         return Ok(false);
     }
-    if cfg!(feature = "loopback-http") && is_loopback_http(&lower) {
+    #[cfg(feature = "loopback-http")]
+    if is_loopback_http(&lower) {
+        // Keeps the marker in the executable (see LOOPBACK_HTTP_MARKER).
+        std::hint::black_box(LOOPBACK_HTTP_MARKER);
         return Ok(true);
     }
     Err(Error::InsecureUrl(url.to_string()))
 }
 
+#[cfg(any(test, feature = "loopback-http"))]
 fn is_loopback_http(lower: &str) -> bool {
     let Some(rest) = lower.strip_prefix("http://") else {
         return false;
@@ -340,18 +246,10 @@ pub fn download(
     }
     // Refuse a bad address before making a folder.
     check_url(url)?;
-    let dir = tempfile::Builder::new().prefix("n8-update-").tempdir()?;
-    let path = dir.path().join(file_name);
-    // Built first, so a failure below removes the folder through its Drop.
-    let mut downloaded = Downloaded {
-        dir: Some(dir),
-        path,
-        len: 0,
-    };
-    let mut file = File::create(&downloaded.path)?;
-    downloaded.len = stream(url, limits, |chunk| file.write_all(chunk), progress)?;
-    file.sync_all()?;
-    drop(file);
+    // Made first, so a failure below removes the folder through its Drop.
+    let (mut downloaded, mut writer) = Downloaded::create(file_name)?;
+    let len = stream(url, limits, |chunk| writer.write_all(chunk), progress)?;
+    downloaded.seal(writer, len)?;
     Ok(downloaded)
 }
 

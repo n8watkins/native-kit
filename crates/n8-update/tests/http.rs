@@ -8,7 +8,10 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use n8_update::{check, download, Error, Feed, InstallMode, Installer, Limits, SignedVersion};
+use base64::Engine;
+use n8_update::{
+    check, download, Error, Feed, InstallMode, Installer, Limits, SignedVersion, Trust,
+};
 
 const PAYLOAD: &[u8] = include_bytes!("fixtures/payload.exe");
 const TEST_KEY: &str = include_str!("fixtures/test.pub");
@@ -153,14 +156,12 @@ fn check_download_verify_and_build_the_installer() {
     assert_eq!(last.total, Some(PAYLOAD.len() as u64));
 
     let folder = file.path().parent().unwrap().to_path_buf();
-    let verified = file
-        .verify(&release, TEST_KEY, SignedVersion::Required)
-        .unwrap();
+    let verified = file.verify(&release, &trust()).unwrap();
     assert_eq!(
         verified.verified().signed_version.as_deref(),
         Some("0.99.0")
     );
-    let installer = Installer::nsis(verified, InstallMode::Quiet)
+    let installer = Installer::nsis(verified, InstallMode::Quiet, "0.98.0")
         .unwrap()
         .restart_with(["--minimized"]);
     assert_eq!(installer.parameters(), "/S /UPDATE /R /ARGS --minimized");
@@ -195,9 +196,7 @@ fn refuses_a_changed_byte_and_removes_the_file() {
     .unwrap();
     let file = download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
     let folder = file.path().parent().unwrap().to_path_buf();
-    let error = file
-        .verify(&release, TEST_KEY, SignedVersion::Required)
-        .unwrap_err();
+    let error = file.verify(&release, &trust()).unwrap_err();
     assert!(matches!(error, Error::BadSignature(_)), "{error}");
     assert!(!folder.exists());
 }
@@ -214,9 +213,7 @@ fn refuses_another_keys_signature() {
     .unwrap()
     .unwrap();
     let file = download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
-    assert!(file
-        .verify(&release, TEST_KEY, SignedVersion::Required)
-        .is_err());
+    assert!(file.verify(&release, &trust()).is_err());
 }
 
 #[test]
@@ -231,9 +228,7 @@ fn refuses_a_feed_announcing_another_version_than_the_signed_one() {
     .unwrap()
     .unwrap();
     let file = download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
-    let error = file
-        .verify(&release, TEST_KEY, SignedVersion::Required)
-        .unwrap_err();
+    let error = file.verify(&release, &trust()).unwrap_err();
     assert!(
         matches!(error, Error::SignedVersionMismatch { .. }),
         "{error}"
@@ -335,12 +330,216 @@ fn http_on_another_computer_is_refused_even_with_the_test_feature() {
     assert!(matches!(error, Error::InsecureUrl(_)), "{error}");
 }
 
+fn trust() -> Trust<'static> {
+    Trust {
+        public_key: TEST_KEY,
+        signed_version: SignedVersion::Required,
+        file_prefix: None,
+    }
+}
+
+/// A key made for one test, signing like `tauri signer sign`: the
+/// signature's trusted comment names the file and, optionally, the version.
+struct Signer {
+    keys: minisign::KeyPair,
+}
+
+impl Signer {
+    fn new() -> Self {
+        Self {
+            keys: minisign::KeyPair::generate_unencrypted_keypair().unwrap(),
+        }
+    }
+
+    fn public_key(&self) -> String {
+        let text = self.keys.pk.to_box().unwrap().to_string();
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    fn sign(&self, data: &[u8], file: &str, version: Option<&str>) -> String {
+        let mut comment = format!("timestamp:1796084487\tfile:{file}");
+        if let Some(version) = version {
+            comment.push_str(&format!("\tversion:{version}"));
+        }
+        let signature = minisign::sign(
+            Some(&self.keys.pk),
+            &self.keys.sk,
+            std::io::Cursor::new(data),
+            Some(&comment),
+            Some("signature from tauri secret key"),
+        )
+        .unwrap();
+        base64::engine::general_purpose::STANDARD.encode(signature.to_string())
+    }
+}
+
+/// Serves `body` as an update for `version`, downloads it and returns what
+/// `Downloaded::verify` makes of it with `public_key` and `file_prefix`.
+fn fetch_and_verify(
+    body: Vec<u8>,
+    version: &str,
+    signature: &str,
+    public_key: &str,
+    file_prefix: Option<&str>,
+    file_name: &str,
+) -> Result<n8_update::VerifiedDownload, Error> {
+    let base = base_with_feed(version, signature, Reply::Ok(body));
+    let release = check(
+        &format!("{base}/latest.json"),
+        "0.0.1",
+        target(),
+        &Limits::default(),
+    )?
+    .expect("newer than 0.0.1");
+    let file = download(&release.url, &Limits::default(), file_name, |_| {})?;
+    file.verify(
+        &release,
+        &Trust {
+            public_key,
+            signed_version: SignedVersion::Required,
+            file_prefix,
+        },
+    )
+}
+
 #[test]
 fn a_file_that_is_not_a_program_is_not_an_installer() {
-    // Signed correctly, but not a Windows program: refused before starting.
-    // (The fixture starts with MZ, so make a copy that does not; it then
-    // fails the signature, which is checked first. The MZ check is the
-    // plugin's second guard and is covered by checking it directly.)
+    let signer = Signer::new();
+    let body = b"not a program".to_vec();
+    let signature = signer.sign(&body, "App_0.99.0_x64-setup.exe", Some("0.99.0"));
+    let verified = fetch_and_verify(
+        body,
+        "0.99.0",
+        &signature,
+        &signer.public_key(),
+        None,
+        "x.exe",
+    )
+    .unwrap();
+    assert!(matches!(
+        Installer::nsis(verified, InstallMode::Quiet, "0.98.0"),
+        Err(Error::NotAnInstaller)
+    ));
+}
+
+#[test]
+fn a_setup_must_be_named_exe() {
+    let signer = Signer::new();
+    let body = PAYLOAD.to_vec();
+    let signature = signer.sign(&body, "App_0.99.0_x64-setup.exe", Some("0.99.0"));
+    let verified = fetch_and_verify(
+        body,
+        "0.99.0",
+        &signature,
+        &signer.public_key(),
+        None,
+        "x.msi",
+    )
+    .unwrap();
+    assert!(matches!(
+        Installer::nsis(verified, InstallMode::Quiet, "0.98.0"),
+        Err(Error::NotAnInstaller)
+    ));
+}
+
+#[test]
+fn a_setup_that_is_not_newer_than_the_running_copy_is_refused() {
+    let signer = Signer::new();
+    let body = PAYLOAD.to_vec();
+    let signature = signer.sign(&body, "App_0.99.0_x64-setup.exe", Some("0.99.0"));
+    for current in ["0.99.0", "1.0.0"] {
+        let verified = fetch_and_verify(
+            body.clone(),
+            "0.99.0",
+            &signature,
+            &signer.public_key(),
+            None,
+            "x.exe",
+        )
+        .unwrap();
+        let error = Installer::nsis(verified, InstallMode::Quiet, current).unwrap_err();
+        assert!(matches!(error, Error::NotNewer { .. }), "{error}");
+    }
+}
+
+/// With `IfPresent` an old signature without a version passes the check,
+/// but the installer still refuses it when the announced version is not
+/// newer, whatever the caller compared before.
+#[test]
+fn an_unbound_setup_is_held_to_the_announced_version() {
+    let signer = Signer::new();
+    let body = PAYLOAD.to_vec();
+    let signature = signer.sign(&body, "App_0.5.0_x64-setup.exe", None);
+    let base = base_with_feed("0.5.0", &signature, Reply::Ok(body));
+    let release = Feed::fetch(&format!("{base}/latest.json"), &Limits::default())
+        .unwrap()
+        .release_for(&[target()])
+        .unwrap();
+    let key = signer.public_key();
+    let download_it = || download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
+    let required = Trust {
+        public_key: &key,
+        signed_version: SignedVersion::Required,
+        file_prefix: None,
+    };
+    assert!(matches!(
+        download_it().verify(&release, &required),
+        Err(Error::MissingSignedVersion)
+    ));
+    let migration = Trust {
+        signed_version: SignedVersion::IfPresent,
+        ..required
+    };
+    let verified = download_it().verify(&release, &migration).unwrap();
+    assert!(matches!(
+        Installer::nsis(verified, InstallMode::Quiet, "0.9.0"),
+        Err(Error::NotNewer { .. })
+    ));
+    let verified = download_it().verify(&release, &migration).unwrap();
+    assert!(Installer::nsis(verified, InstallMode::Quiet, "0.4.0").is_ok());
+}
+
+#[test]
+fn a_file_signed_for_another_product_is_refused() {
+    let signer = Signer::new();
+    let body = PAYLOAD.to_vec();
+    let key = signer.public_key();
+    let stable = signer.sign(&body, "Scribe_0.99.0_x64-setup.exe", Some("0.99.0"));
+    let dev = signer.sign(&body, "Scribe Dev_0.99.0_x64-setup.exe", Some("0.99.0"));
+    // Each build takes its own...
+    assert!(fetch_and_verify(
+        body.clone(),
+        "0.99.0",
+        &stable,
+        &key,
+        Some("Scribe_"),
+        "x.exe"
+    )
+    .is_ok());
+    assert!(fetch_and_verify(
+        body.clone(),
+        "0.99.0",
+        &dev,
+        &key,
+        Some("Scribe Dev_"),
+        "x.exe"
+    )
+    .is_ok());
+    // ...and refuses the other's, though the key is the same.
+    let error =
+        fetch_and_verify(body.clone(), "0.99.0", &dev, &key, Some("Scribe_"), "x.exe").unwrap_err();
+    assert!(matches!(error, Error::WrongFile { .. }), "{error}");
+    let error =
+        fetch_and_verify(body, "0.99.0", &stable, &key, Some("Scribe Dev_"), "x.exe").unwrap_err();
+    assert!(matches!(error, Error::WrongFile { .. }), "{error}");
+}
+
+/// Where the system lets another program change the file after the check
+/// (not Windows, where the held file refuses it), the check right before the
+/// start catches it.
+#[cfg(not(windows))]
+#[test]
+fn a_file_changed_after_the_check_is_refused_at_the_start() {
     let base = base_with_feed("0.99.0", BOUND, Reply::Ok(PAYLOAD.to_vec()));
     let release = check(
         &format!("{base}/latest.json"),
@@ -351,12 +550,71 @@ fn a_file_that_is_not_a_program_is_not_an_installer() {
     .unwrap()
     .unwrap();
     let file = download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
-    let verified = file
-        .verify(&release, TEST_KEY, SignedVersion::Required)
+    let verified = file.verify(&release, &trust()).unwrap();
+    let mut changed = PAYLOAD.to_vec();
+    changed[4] ^= 1;
+    std::fs::write(verified.path(), &changed).unwrap();
+    let installer = Installer::nsis(verified, InstallMode::Quiet, "0.98.0");
+    // The installer reads through the held handle, which sees the new bytes
+    // here; either it or the start refuses them.
+    let refused = match installer {
+        Err(error) => error,
+        Ok(installer) => installer.launch().unwrap_err(),
+    };
+    assert!(matches!(refused, Error::BadSignature(_)), "{refused}");
+}
+
+/// On Windows, nobody can write the verified file while it is held.
+#[cfg(windows)]
+#[test]
+fn a_held_setup_cannot_be_overwritten() {
+    let base = base_with_feed("0.99.0", BOUND, Reply::Ok(PAYLOAD.to_vec()));
+    let release = check(
+        &format!("{base}/latest.json"),
+        "0.98.0",
+        target(),
+        &Limits::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let file = download(&release.url, &Limits::default(), "x.exe", |_| {}).unwrap();
+    let verified = file.verify(&release, &trust()).unwrap();
+    assert!(std::fs::write(verified.path(), b"MZ evil").is_err());
+    assert!(std::fs::remove_file(verified.path()).is_err());
+    let installer = Installer::nsis(verified, InstallMode::Quiet, "0.98.0").unwrap();
+    assert_eq!(installer.parameters(), "/S /UPDATE /R /ARGS");
+}
+
+/// The real start, through ShellExecuteW, of a held setup: a signed copy of
+/// Windows' own `whoami.exe`, which prints an error for the setup's
+/// arguments and exits. Runs on CI runners only, so it never opens a
+/// console window on someone's desktop.
+#[cfg(windows)]
+#[test]
+fn launch_starts_the_held_setup() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("skipped: starts a program, so it runs on CI only");
+        return;
+    }
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let body = std::fs::read(format!("{system}\\System32\\whoami.exe")).unwrap();
+    let signer = Signer::new();
+    let signature = signer.sign(&body, "App_0.99.0_x64-setup.exe", Some("0.99.0"));
+    let verified = fetch_and_verify(
+        body,
+        "0.99.0",
+        &signature,
+        &signer.public_key(),
+        Some("App_"),
+        "App-0.99.0-setup.exe",
+    )
+    .unwrap();
+    let path = Installer::nsis(verified, InstallMode::Quiet, "0.98.0")
+        .unwrap()
+        .launch()
         .unwrap();
-    std::fs::write(verified.path(), b"not a program").unwrap();
-    assert!(matches!(
-        Installer::nsis(verified, InstallMode::Quiet),
-        Err(Error::NotAnInstaller)
-    ));
+    assert!(path.exists(), "a started setup keeps its folder");
+    // Give the program a moment to run and exit, then tidy up.
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

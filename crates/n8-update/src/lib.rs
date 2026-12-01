@@ -21,15 +21,25 @@
 //! install a fixed release on its own when a broken one cannot start.
 //!
 //! ```no_run
-//! use n8_update::{check, download, InstallMode, Installer, Limits, SignedVersion};
+//! use std::time::Duration;
+//! use n8_update::{check, download, InstallMode, Installer, Limits, SignedVersion, Trust};
 //!
 //! # fn main() -> Result<(), n8_update::Error> {
+//! // At start, off the interface thread: folders an earlier run left behind.
+//! n8_update::cleanup_stale(Duration::from_secs(24 * 3600));
+//!
+//! let current = "1.2.3";
 //! let limits = Limits::default();
 //! let feed = "https://github.com/OWNER/APP/releases/latest/download/latest.json";
-//! if let Some(release) = check(feed, "1.2.3", n8_update::target().unwrap(), &limits)? {
+//! if let Some(release) = check(feed, current, n8_update::target().unwrap(), &limits)? {
 //!     let file = download(&release.url, &limits, "App-setup.exe", |_progress| {})?;
-//!     let verified = file.verify(&release, "PUBLIC KEY (base64)", SignedVersion::Required)?;
-//!     let installer = Installer::nsis(verified, InstallMode::Quiet)?
+//!     let trust = Trust {
+//!         public_key: "PUBLIC KEY (base64)",
+//!         signed_version: SignedVersion::Required,
+//!         file_prefix: Some("App_"),
+//!     };
+//!     let verified = file.verify(&release, &trust)?;
+//!     let installer = Installer::nsis(verified, InstallMode::Quiet, current)?
 //!         .restart_with(std::env::args_os().skip(1));
 //!     // Stop the app's own work first, then:
 //!     installer.launch()?;
@@ -41,14 +51,16 @@
 mod download;
 mod error;
 mod feed;
+mod file;
 mod install;
 mod start_guard;
 mod verify;
 mod version;
 
-pub use download::{download, fetch, Downloaded, Limits, Progress, VerifiedDownload};
+pub use download::{download, fetch, Limits, Progress, LOOPBACK_HTTP_MARKER};
 pub use error::Error;
 pub use feed::{check, target, Feed, Platform, Release};
+pub use file::{cleanup_stale, Downloaded, Trust, VerifiedDownload};
 pub use install::{escape_nsis_arg, InstallMode, Installer};
 pub use start_guard::StartGuard;
 pub use verify::{verify, SignedVersion, Verified};

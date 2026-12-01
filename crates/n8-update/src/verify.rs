@@ -23,8 +23,11 @@ pub enum SignedVersion {
     /// older signed setup offered as a newer version.
     Required,
     /// A signed version, when present, must match; a signature without one
-    /// passes. This is the plugin's default, for releases signed before
-    /// `--app-version` was used.
+    /// passes. This is the plugin's default. Migration only: it lets an
+    /// older signed setup pass as a newer version, so an app uses it at most
+    /// while its published releases are still signed without a version. N8
+    /// Tray (Traybay) must sign its releases with `--app-version` before it
+    /// switches to this crate, and then use `Required`.
     IfPresent,
 }
 
@@ -36,11 +39,14 @@ pub struct Verified {
     pub trusted_comment: String,
     /// The version the file was signed for, when the signature names one.
     pub signed_version: Option<String>,
+    /// The file name it was signed under (`file:`), when the signature names
+    /// one.
+    pub signed_file: Option<String>,
 }
 
 fn base64_to_string(base64_string: &str) -> Result<String, Error> {
     let decoded = base64::engine::general_purpose::STANDARD
-        .decode(base64_string.trim())
+        .decode(base64_string)
         .map_err(|error| Error::InvalidSignatureFormat(format!("base64: {error}")))?;
     String::from_utf8(decoded)
         .map_err(|_| Error::InvalidSignatureFormat("not UTF-8 after base64".into()))
@@ -105,6 +111,10 @@ pub fn verify(
     Ok(Verified {
         trusted_comment: trusted_comment.to_string(),
         signed_version: signed_version(trusted_comment).map(str::to_string),
+        signed_file: trusted_comment
+            .split('\t')
+            .find_map(|field| field.strip_prefix("file:"))
+            .map(str::to_string),
     })
 }
 

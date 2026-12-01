@@ -10,8 +10,7 @@ use crate::Error;
 /// Parses a version the way the plugin reads the feed's: SemVer, with an
 /// optional leading `v`.
 pub fn parse_version(version: &str) -> Result<Version, Error> {
-    let trimmed = version.trim();
-    Version::parse(trimmed.trim_start_matches('v'))
+    Version::parse(version.trim_start_matches('v'))
         .map_err(|_| Error::InvalidVersion(version.to_string()))
 }
 
@@ -52,8 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_v_and_spaces_are_accepted() {
-        assert_eq!(parse_version(" v1.2.3 ").unwrap(), Version::new(1, 2, 3));
+    fn a_leading_v_is_accepted_and_spaces_are_not_like_the_plugin() {
+        assert_eq!(parse_version("v1.2.3").unwrap(), Version::new(1, 2, 3));
+        assert!(parse_version(" 1.2.3").is_err());
     }
 
     #[test]

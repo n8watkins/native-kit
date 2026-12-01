@@ -42,7 +42,18 @@ pub enum Error {
         signed: String,
         announced: String,
     },
-    /// The downloaded file is not a Windows program.
+    /// The update was signed under a file name for another product (see
+    /// [`crate::Trust::file_prefix`]).
+    WrongFile {
+        signed: String,
+        expected_prefix: String,
+    },
+    /// The verified setup is not newer than the running version.
+    NotNewer {
+        offered: String,
+        current: String,
+    },
+    /// The downloaded file is not a Windows program (`.exe`, starting `MZ`).
     NotAnInstaller,
     /// Starting the setup failed.
     Launch(String),
@@ -81,6 +92,17 @@ impl fmt::Display for Error {
             Self::SignedVersionMismatch { signed, announced } => write!(
                 f,
                 "the update was signed for {signed}, but the feed announces {announced}"
+            ),
+            Self::WrongFile {
+                signed,
+                expected_prefix,
+            } => write!(
+                f,
+                "the update was signed as {signed:?}, not a file starting {expected_prefix:?}"
+            ),
+            Self::NotNewer { offered, current } => write!(
+                f,
+                "the update is {offered}, not newer than the running {current}"
             ),
             Self::NotAnInstaller => write!(f, "the download is not a Windows setup program"),
             Self::Launch(message) => write!(f, "could not start the setup: {message}"),
