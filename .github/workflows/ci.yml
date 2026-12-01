@@ -1,0 +1,80 @@
+# The crates' checks on Windows, macOS and Linux (GitHub-hosted runners).
+# Branch protection requires only "CI result".
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # the release train and manual runs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - name: Format
+        run: cargo fmt --all --check
+      # Both feature sets: the loopback-http test feature must never be
+      # needed for a clean build, and its tests (tests/http.rs) need it.
+      - name: Clippy (default features)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test (default features)
+        run: cargo test --locked --workspace
+      - name: Test (all features)
+        run: cargo test --locked --workspace --all-features
+      - name: No app framework in the dependency tree
+        shell: bash
+        run: |
+          if cargo tree --locked --workspace -e normal --all-features | grep -i -E '\b(tauri|slint)'; then
+            echo "::error::native-kit crates must not depend on Tauri or Slint"
+            exit 1
+          fi
+      - name: Docs build without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+
+  # The only required check: passes when every job above passed.
+  result:
+    name: CI result
+    if: always()
+    needs: [rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              exit 1
+            fi
+          done

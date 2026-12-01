@@ -1,0 +1,38 @@
+[package]
+name = "n8-update"
+# The kit's version: release-kit bumps it (.release.json) and tags the release.
+version = "0.1.0"
+description = "A self-updater for native desktop apps that reads Tauri's update feed, verifies minisign signatures and starts NSIS setups the way tauri-plugin-updater does."
+authors = ["Nathan Watkins"]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# Test builds only: lets a feed and its downloads come from plain HTTP on this
+# computer (127.0.0.1, ::1 or localhost). Any other http: address is still
+# refused, and an app must never turn this on in a release build.
+loopback-http = []
+
+[dependencies]
+# Signature checks: the same crates and major versions tauri-plugin-updater
+# 2.14.1 uses for verify_signature, so the check is byte for byte its own.
+minisign-verify = "0.3"
+base64 = "0.22"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The download: blocking, rustls with the bundled web PKI roots, no async
+# runtime. The same major N8 Tray's core already uses.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# A fresh folder per download, removed when the download is dropped.
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+# ShellExecuteW, as tauri-plugin-updater starts the setup.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"

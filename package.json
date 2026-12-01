@@ -1,0 +1,17 @@
+{
+  "name": "native-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tooling only: release-kit (versions, changelog, tags, commit checks) for native-kit, whose crates are Rust.",
+  "license": "MIT",
+  "scripts": {
+    "lint": "cargo fmt --all --check && cargo clippy --locked --all-targets --all-features -- -D warnings",
+    "test": "cargo test --locked --all-features",
+    "release": "release-kit release",
+    "release:check": "release-kit check && npm run lint && npm test",
+    "prepare": "git config core.hooksPath .githooks || true"
+  },
+  "devDependencies": {
+    "release-kit": "github:n8watkins/release-kit#v2.12.0"
+  }
+}
