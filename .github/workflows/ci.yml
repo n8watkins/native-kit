@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch: # the release train and manual runs
+  workflow_dispatch: # manual runs
 
 permissions:
   contents: read

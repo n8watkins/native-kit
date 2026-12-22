@@ -6,12 +6,13 @@
       "pattern": "^name = \"n8-update\"\\r?\\nversion = \"([^\"]+)\""
     }
   ],
-  "workflows": "package",
   "repository": "n8watkins/native-kit",
   "visibility": "public",
   "protect": {
     "checks": [
       "CI result"
     ]
-  }
+  },
+  "level": "release",
+  "branchRules": false
 }
